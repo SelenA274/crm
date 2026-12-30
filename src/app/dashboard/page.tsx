@@ -7,6 +7,7 @@ import api from "@/lib/axios"
 import { toast } from "react-toastify"
 import { ShoppingBag, Users, Package, DollarSign, AlertTriangle, Plus, UserPlus, ShoppingCart } from "lucide-react"
 import Link from "next/link"
+import type { Product } from "@/types/product"
 import {
   AreaChart, Area, XAxis, YAxis, CartesianGrid,
   Tooltip, ResponsiveContainer
@@ -71,10 +72,23 @@ function generateRevenueData(orders: any[], filter: TimeFilter): { date: string;
   return slots
 }
 
+// The backend returns at most 100 products per request, so read every page.
+async function fetchAllProducts(): Promise<{ products: Product[]; totalCount: number }> {
+  const getPage = (page: number) => api.get("/product", { params: { page, limit: 100 } })
+  const first = await getPage(1)
+  const products: Product[] = [...(first.data.data || [])]
+  for (let page = 2; page <= (first.data.totalPages || 1); page++) {
+    const res = await getPage(page)
+    products.push(...(res.data.data || []))
+  }
+  return { products, totalCount: first.data.totalCount ?? products.length }
+}
+
 function buildActivityLog(orders: any[], users: any[], lowStock: any[]) {
   const activities: { id: string; type: "order" | "user" | "stock"; text: string; date: string }[] = []
 
-  orders.slice(-5).reverse().forEach((o) => {
+  // The backend returns orders newest first.
+  orders.slice(0, 5).forEach((o) => {
     const name = o.user?.name || o.shippingAddress?.fullName || "Someone"
     activities.push({ id: o._id, type: "order", text: `New order #${o._id.slice(-6)} placed by ${name}`, date: o.createdAt })
   })
@@ -83,7 +97,9 @@ function buildActivityLog(orders: any[], users: any[], lowStock: any[]) {
     activities.push({ id: u._id, type: "user", text: `${u.name} registered a new account`, date: u.createdAt })
   })
 
-  lowStock.forEach((p) => {
+  // The alert above lists every low-stock product. Only show a few here, so they
+  // do not push orders and new users out of the log.
+  lowStock.slice(0, 3).forEach((p) => {
     const stock =
       p.variants?.reduce(
         (sum: number, v: any) => sum + (v.stock || 0),
@@ -108,7 +124,7 @@ export default function DashboardPage() {
   const { isAuthenticated } = useAppSelector((state) => state.auth)
   const router = useRouter()
   const [allOrders, setAllOrders] = useState<any[]>([])
-  const [allProducts, setAllProducts] = useState<any[]>([])
+  const [totalProducts, setTotalProducts] = useState(0)
   const [allUsers, setAllUsers] = useState<any[]>([])
   const [filter, setFilter] = useState<TimeFilter>("week")
   const [lowStock, setLowStock] = useState<any[]>([])
@@ -122,14 +138,14 @@ export default function DashboardPage() {
         const [oR, uR, pR] = await Promise.all([
           api.get("/order", config),
           api.get("/users", config),
-          api.get("/product?page=1", config)
+          fetchAllProducts()
         ])
         const orders = oR.data.data || []
         const users = uR.data.data || []
-        const products = pR.data.data || pR.data || []
-        setAllOrders(orders); setAllUsers(users); setAllProducts(products)
+        const { products, totalCount } = pR
+        setAllOrders(orders); setAllUsers(users); setTotalProducts(totalCount)
         setLowStock(
-          products.filter((p: any) => {
+          products.filter((p) => {
             const stock =
               p.variants?.reduce(
                 (sum: number, v: any) => sum + (v.stock || 0),
@@ -145,15 +161,17 @@ export default function DashboardPage() {
   }, [isAuthenticated, router])
 
   const filtered = filterOrders(allOrders, filter)
-  const revenue = filtered.reduce((s: number, o: any) => s + (o.totalPrice || 0), 0)
-  const revenueData = generateRevenueData(filtered, filter)
-  const recentOrders = [...allOrders].reverse().slice(0, 5)
+  // Cancelled orders still count as orders, but they bring in no revenue.
+  const revenueOrders = filtered.filter((o) => o.orderStatus !== "cancelled")
+  const revenue = revenueOrders.reduce((s: number, o) => s + (o.totalPrice || 0), 0)
+  const revenueData = generateRevenueData(revenueOrders, filter)
+  const recentOrders = allOrders.slice(0, 5)
   const activityLog = buildActivityLog(allOrders, allUsers, lowStock)
 
   const stats = {
     totalOrders: filtered.length,
     totalUsers: allUsers.length,
-    totalProducts: allProducts.length,
+    totalProducts,
     totalRevenue: revenue,
   }
 
